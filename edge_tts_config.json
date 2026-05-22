@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "voice": "th-TH-PremwadeeNeural",
+  "rate": "+0%",
+  "volume": "+0%",
+  "pitch": "+0Hz",
+  "_comment": "Microsoft Edge TTS — free, no API key. Female: th-TH-PremwadeeNeural / th-TH-AcharaNeural. Male: th-TH-NiwatNeural. Set enabled:false to force browser Web Speech fallback."
+}

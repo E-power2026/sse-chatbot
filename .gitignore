@@ -1,0 +1,7 @@
+# never commit secrets
+gemini_config.local.json
+.env
+*.key
+__pycache__/
+*.pyc
+test_*.mp3
