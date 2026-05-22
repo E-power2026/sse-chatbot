@@ -22,6 +22,7 @@ Config:
 
 import os
 import json
+import time
 import base64
 import urllib.request
 import urllib.error
@@ -123,12 +124,21 @@ def thai_today_line():
 
 # ------------------------------------------------------------------ Gemini
 
+def _is_retryable(code, msg):
+    """Transient Gemini errors worth retrying / falling back on (overload, rate, 5xx)."""
+    m = (msg or "").lower()
+    return (code in (429, 500, 502, 503)
+            or "high demand" in m or "overloaded" in m
+            or "unavailable" in m or "try again" in m)
+
+
 def call_gemini_stream(api_key, model, contents, system_prompt, with_search=False):
-    """Stream Gemini generateContent. Yields text deltas (str), or {'error': msg} on failure."""
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
-        f":streamGenerateContent?alt=sse&key={api_key}"
-    )
+    """Stream Gemini generateContent. Yields text deltas (str), or {'error': msg} on failure.
+    Retries transient overloads on the same model, then falls back to a sibling model —
+    so the visitor rarely sees the 'model is experiencing high demand' error."""
+    models = [model]
+    if model != "gemini-2.0-flash":
+        models.append("gemini-2.0-flash")  # stable fallback when primary is overloaded
     payload = {
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -137,36 +147,60 @@ def call_gemini_stream(api_key, model, contents, system_prompt, with_search=Fals
     if with_search:
         payload["tools"] = [{"google_search": {}}]
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            for raw in resp:
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line.startswith("data: "):
-                    continue
-                body_str = line[6:].strip()
-                if not body_str or body_str == "[DONE]":
-                    continue
+    last_err = "unknown error"
+
+    for mdl in models:
+        for attempt in range(2):          # up to 2 tries per model
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}"
+                f":streamGenerateContent?alt=sse&key={api_key}"
+            )
+            req = urllib.request.Request(url, data=data, method="POST")
+            req.add_header("Content-Type", "application/json")
+            yielded = False
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line.startswith("data: "):
+                            continue
+                        body_str = line[6:].strip()
+                        if not body_str or body_str == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(body_str)
+                        except Exception:
+                            continue
+                        cand = (obj.get("candidates") or [{}])[0]
+                        parts = cand.get("content", {}).get("parts", [])
+                        for p in parts:
+                            t = p.get("text", "")
+                            if t:
+                                yielded = True
+                                yield t
+                return                      # stream completed OK
+            except urllib.error.HTTPError as e:
                 try:
-                    obj = json.loads(body_str)
+                    msg = json.loads(e.read().decode("utf-8")).get("error", {}).get("message", str(e))
                 except Exception:
-                    continue
-                cand = (obj.get("candidates") or [{}])[0]
-                parts = cand.get("content", {}).get("parts", [])
-                for p in parts:
-                    t = p.get("text", "")
-                    if t:
-                        yield t
-    except urllib.error.HTTPError as e:
-        try:
-            err_body = json.loads(e.read().decode("utf-8"))
-            msg = err_body.get("error", {}).get("message", str(e))
-        except Exception:
-            msg = str(e)
-        yield {"error": f"Gemini API error: {msg}"}
-    except Exception as e:
-        yield {"error": f"Gemini stream failed: {e}"}
+                    msg = str(e)
+                last_err = msg
+                if yielded:                 # already streamed text — can't safely retry
+                    yield {"error": f"Gemini API error: {msg}"}
+                    return
+                if _is_retryable(e.code, msg):
+                    time.sleep(1.2 * (attempt + 1))
+                    continue                # retry same model, then fall through to fallback model
+                yield {"error": f"Gemini API error: {msg}"}
+                return
+            except Exception as e:
+                last_err = str(e)
+                if yielded:
+                    yield {"error": f"Gemini stream failed: {e}"}
+                    return
+                time.sleep(1.0)
+                continue
+    yield {"error": f"Gemini API error: {last_err}"}
 
 
 def call_gemini_api(api_key, model, contents, system_prompt, with_search=False):
