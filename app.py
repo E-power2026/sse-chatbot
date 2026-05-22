@@ -236,6 +236,26 @@ def call_edge_tts(cfg, text):
         return False, f"Edge TTS failed: {e}", "audio/mpeg"
 
 
+def call_gtts(text, lang="th"):
+    """Fallback TTS via Google Translate TTS (free, no key, works from cloud IPs).
+    Edge TTS is blocked from datacenter IPs (Render), so this is the production voice.
+    Returns (ok, audio_b64_or_error, mime). MP3."""
+    try:
+        from gtts import gTTS
+        import io
+    except ImportError as e:
+        return False, f"gTTS not installed: {e}", "audio/mpeg"
+    try:
+        buf = io.BytesIO()
+        gTTS(text, lang=lang).write_to_fp(buf)
+        data = buf.getvalue()
+        if not data:
+            return False, "gTTS returned empty audio", "audio/mpeg"
+        return True, base64.b64encode(data).decode("ascii"), "audio/mpeg"
+    except Exception as e:
+        return False, f"gTTS failed: {e}", "audio/mpeg"
+
+
 # ------------------------------------------------------------------ system prompt builder
 
 def build_system_prompt(cfg, mode):
@@ -411,10 +431,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"success": False, "error": "text is required"})
         if len(text) > 5000:
             text = text[:5000]
+        # Try Edge TTS first (premium Premwadee voice). It works from a dev machine
+        # but is blocked from datacenter IPs, so fall back to gTTS on the server.
         ok, audio_or_err, mime = call_edge_tts(tcfg, text)
         if ok:
-            return self._send(200, {"success": True, "audio_b64": audio_or_err, "mime": mime})
-        return self._send(200, {"success": False, "error": audio_or_err})
+            return self._send(200, {"success": True, "audio_b64": audio_or_err, "mime": mime, "engine": "edge"})
+        ok2, audio2, mime2 = call_gtts(text)
+        if ok2:
+            return self._send(200, {"success": True, "audio_b64": audio2, "mime": mime2, "engine": "gtts"})
+        return self._send(200, {"success": False, "error": f"{audio_or_err} | {audio2}"})
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
